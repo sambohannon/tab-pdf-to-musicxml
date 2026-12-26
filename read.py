@@ -1,20 +1,11 @@
 #!/usr/bin/python3
-"""Reads printed guitar tab from a PDF whose tab lines are pictures (Ultimate Guitar printed from Firefox) into MusicXML.
-read.py FILE.pdf OUTPUT_FOLDER --tuning "D2 A2 E3 A3 C#4 E4" [--line N] [--tempo 88] [--title T] [--text] [--truth FILE.txt]
-Runs in a sandbox: no internet, no home folder, the PDF read-only. Anything it is unsure of is listed, never guessed silently.
-Not read: let ring, lyrics, section names, strum arrows, tempo, tuning; rests and single notes with a flag have not been seen yet."""
+"""Reads a guitar tab or a chord sheet from a PDF (Ultimate Guitar printed from Firefox) into MusicXML.
+read.py FILE.pdf OUTPUT_FOLDER    writes OUTPUT_FOLDER/song.musicxml
+Title, tuning and tempo come from the page; the options below go before what the page says.
+Runs in a sandbox: no internet, no home folder, the PDF read-only. What it is unsure of is listed, not guessed silently."""
 import argparse, base64, json, os, re, shutil, subprocess, sys, zlib
 from xml.sax.saxutils import escape
 HERE = os.path.dirname(os.path.realpath(__file__))
-
-
-def pictures(raw, most=60_000_000):
-    import numpy as np
-    for m in re.finditer(rb"/Subtype /Image\s*/Width (\d+)\s*/Height (\d+)\s*/ColorSpace /DeviceRGB\s*/BitsPerComponent 8\s*/Filter /FlateDecode[^>]*>>\s*stream\r?\n", raw):
-        w, h = int(m[1]), int(m[2])
-        if w * h * 3 > most: continue
-        d = zlib.decompressobj().decompress(raw[m.end():], w * h * 3)
-        if len(d) == w * h * 3: yield np.frombuffer(d, np.uint8).reshape(h, w, 3).min(2)
 
 
 def save(path, v, step=2):
@@ -54,7 +45,7 @@ def read(v):
         else: frets.append([s, b[0], b[2], l])
     out, edges = [], [a for a, _ in lines] + ([v.shape[1]] if not lines or v.shape[1] - lines[-1][1] > 2 * g else [])
     for a, z in zip(edges, edges[1:]):
-        bar = {"notes": [], "unsure": [t for x, t in odd if a < x < z]}; here = [t for t in frets if a < (t[1] + t[2]) / 2 < z]; notes = bar["notes"]
+        bar = {"notes": [], "x0": a, "x1": z, "unsure": [t for x, t in odd if a < x < z]}; here = [t for t in frets if a < (t[1] + t[2]) / 2 < z]; notes = bar["notes"]
         def add(x, mine, length):
             mine = sorted(mine); x0, x1 = min([t[1] for t in mine] or [x]), max([t[2] for t in mine] or [x])
             ends = [ys[t[0] - 1] for t in mine]
@@ -90,6 +81,8 @@ def read(v):
                 if p["marks"].get(s) == "slide": continue
                 y = ys[s - 1]; end = min(p["x1"] + 1.4 * g, (n["x0"] if n and s in n["frets"] else z) - 1)
                 if any(.5 * g < b[2] - b[0] < 1.1 * g and .4 * g < b[3] - b[1] < g and b[0] - p["x1"] < .4 * g + 8 for b in find.lines_between(clean, p["x1"] + 1, end, y - 1.1 * g, y + .1 * g)): p["marks"][s] = "slide out"
+        for n in notes:      # a tall arrow just before a chord
+            if len(n["frets"]) > 2: n["roll"] = find.arrow(ink, n, ys, g)
         out.append(bar)
     return out
 
@@ -117,9 +110,30 @@ NAMES = "C C# D D# E F F# G G# A A# B".split()
 TYPES = {16: "whole", 8: "half", 4: "quarter", 2: "eighth", 1: "16th"}
 
 
-def musicxml(bars, tuning, tempo, title):
+def put(bars, a, K):
+    """Gives the words, let ring, section and tempo printed around one line to its bars and notes."""
+    for x0, x1 in a["ring"]:
+        for b in bars:
+            for n in b["notes"]:
+                if x0 - 6 < n["x"] < x1: n["ring"] = True
+    for x, name in a["title"]: min(bars, key=lambda b: abs(b["x0"] - x))["section"] = name
+    if a["tempo"]: bars[0]["tempo"] = a["tempo"]
+    home = lambda x: next((b for b in bars if b["x0"] <= x < b["x1"]), bars[-1])
+    for t, x, before, after in a["words"]:
+        b = home(x); near = min(b["notes"], key=lambda n: abs(n["x"] - x)) if b["notes"] else b; near.setdefault("words", []).append((t, before, after))
+    for x, why in a["unsure"]: home(x)["unsure"].append(why)
+
+
+def lyric(words):
+    """Several words on one note are kept apart by a space."""
+    if not words: return ""
+    kind = {(False, False): "single", (False, True): "begin", (True, True): "middle", (True, False): "end"}
+    return '<lyric number="1">' + "<elision> </elision>".join(f"<syllabic>{kind[bool(b), bool(a)]}</syllabic><text>{escape(t)}</text>" for t, b, a in words) + "</lyric>"
+
+
+def musicxml(bars, tuning, tempo, title, artist=None):
     open_ = [NAMES.index(t[:-1]) + 12 * (int(t[-1]) + 1) for t in tuning]     # string 6 first
-    x = ['<?xml version="1.0" encoding="UTF-8"?>', f'<score-partwise version="4.0"><work><work-title>{escape(title)}</work-title></work><part-list><score-part id="P1"><part-name>Guitar</part-name></score-part></part-list><part id="P1">']
+    x = ['<?xml version="1.0" encoding="UTF-8"?>', f'<score-partwise version="4.0"><work><work-title>{escape(title)}</work-title></work>{f'<identification><creator type="composer">{escape(artist)}</creator></identification>' if artist else ""}<part-list><score-part id="P1"><part-name>Guitar</part-name></score-part></part-list><part id="P1">']
     size, before = None, {}
     for i, b in enumerate(bars, 1):
         x.append(f'<measure number="{i}">'); time = ""
@@ -130,18 +144,22 @@ def musicxml(bars, tuning, tempo, title):
             x.append(f'<attributes><divisions>4</divisions>{time}<clef><sign>TAB</sign><line>5</line></clef><staff-details><staff-lines>6</staff-lines>{tune}</staff-details></attributes>')
             x.append(f'<direction placement="above"><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>{tempo}</per-minute></metronome></direction-type><sound tempo="{tempo}"/></direction>')
         elif time: x.append(f"<attributes>{time}</attributes>")
-        if not b["notes"]: x.append(f'<note><rest measure="yes"/><duration>{size}</duration></note>')
+        if b.get("section"): x.append(f'<direction placement="above"><direction-type><rehearsal>{escape(b["section"])}</rehearsal></direction-type></direction>')
+        if not b["notes"]: x.append(f'<note><rest measure="yes"/><duration>{size}</duration>{lyric(b.get("words"))}</note>')
         for n in b["notes"]:
+            if n.get("chord"): x.append(n["chord"])
             typ = f'<type>{TYPES[n["len"] * 2 // 3 if n["dot"] else n["len"]]}</type>{"<dot/>" if n["dot"] else ""}'
-            if not n["frets"]: x.append(f'<note><rest/><duration>{n["len"]}</duration>{typ}</note>')
+            if not n["frets"]: x.append(f'<note><rest/><duration>{n["len"]}</duration>{typ}{lyric(n.get("words"))}</note>')
             for k, (s, f) in enumerate(n["frets"].items()):
                 dead = "X" in f; p = open_[6 - s] + (0 if dead else int(f)); nm = NAMES[p % 12]; m, was = n["marks"].get(s), before.get(s)
                 ends = [("stop", was)] if was else []; ends += [("start", m)] if m and m != "slide out" else []
                 tie = "".join(f'<tie type="{t}"/>' for t, w in ends if w == "tie"); note = "".join(f'<tied type="{t}"/>' for t, w in ends if w == "tie")
                 note += "".join(f'<slide line-type="solid" type="{t}"/>' for t, w in ends if w == "slide")
-                tech = f"<string>{s}</string><fret>{0 if dead else f}</fret>" + "".join(f'<{w}-o{"n" if w == "hammer" else "ff"} type="{t}">{w[0].upper() if t == "start" else ""}</{w}-o{"n" if w == "hammer" else "ff"}>' for t, w in ends if w in ("hammer", "pull"))
+                note += '<tied type="let-ring"/>' * bool(n.get("ring"))
+                tech = {"D": "<down-bow/>", "U": "<up-bow/>"}.get(n.get("strum"), "") * (not k) + f"<string>{s}</string><fret>{0 if dead else f}</fret>" + "".join(f'<{w}-o{"n" if w == "hammer" else "ff"} type="{t}">{w[0].upper() if t == "start" else ""}</{w}-o{"n" if w == "hammer" else "ff"}>' for t, w in ends if w in ("hammer", "pull"))
+                roll = f'<arpeggiate direction="{n["roll"]}"/>' if n.get("roll") else ""
                 art = ("<staccato/>" if n["short"] else "") + ("<doit/>" if m == "slide out" else "")
-                x.append(f'<note>{"<chord/>" if k else ""}<pitch><step>{nm[0]}</step>{"<alter>1</alter>" if "#" in nm else ""}<octave>{p // 12 - 1}</octave></pitch><duration>{n["len"]}</duration>{tie}{typ}{"<notehead>x</notehead>" if dead else ""}<notations>{note}<technical>{tech}</technical>{f"<articulations>{art}</articulations>" if art else ""}</notations></note>')
+                x.append(f'<note>{"<chord/>" if k else ""}<pitch><step>{nm[0]}</step>{"<alter>1</alter>" if "#" in nm else ""}<octave>{p // 12 - 1}</octave></pitch><duration>{n["len"]}</duration>{tie}{typ}{"<notehead>x</notehead>" if dead else ""}<notations>{note}<technical>{tech}</technical>{f"<articulations>{art}</articulations>" if art else ""}{roll}</notations>{lyric(n.get("words")) if not k else ""}</note>')
             before = {s: m for s, m in n["marks"].items() if m != "slide out"}
         x.append("</measure>")
     return "\n".join(x) + "\n</part></score-partwise>\n"
@@ -182,29 +200,68 @@ def compare(got, truth):
 
 def inside(a):
     sys.path.insert(0, HERE); sys.dont_write_bytecode = True
-    pics = list(pictures(open("/in.pdf", "rb").read()))
+    import letters
+    import find, pages
+    raw = open("/in.pdf", "rb").read(); pics = pages.pictures(raw)
     if not pics: sys.exit("no tab pictures found in this PDF; only tabs printed to PDF from Firefox are known to work")
     if a.pictures:
         import numpy as np
         wide = max(p.shape[1] for p in pics); rows = [np.pad(p, ((0, 12), (0, wide - p.shape[1])), constant_values=255) for p in pics]
         for i in range(0, len(rows), 4): save(f"/out/lines-{i + 1}.png", np.concatenate(rows[i:i + 4]), 1 if a.pictures > 1 else 2)
         return print(f"{len(pics)} lines, four to a picture: lines-N.png")
-    want = range(1, len(pics) + 1) if a.line == "all" else [int(a.line)]
-    if not all(1 <= n <= len(pics) for n in want): sys.exit(f"line {a.line} not found, the PDF has {len(pics)} pictures")
-    if a.learn: return learn(pics[want[0] - 1], *a.learn.split("="))
-    bars, first = [], {}
-    for n in want:
-        first[len(bars)] = n
-        try: bars += read(pics[n - 1])
-        except ValueError as e: print(f"unsure, line {n}: {e}, left out")
-    xml = musicxml(finish(bars), a.tuning.split(), a.tempo, a.title); f = "song" if a.line == "all" else f"line-{a.line}"
-    open(f"/out/{f}.musicxml", "w").write(xml)
-    print(f"{f}: {len(bars)} bars, {sum(len(b['notes']) for b in bars)} notes and chords, {sum(len(n['frets']) for b in bars for n in b['notes'])} numbers")
+    lines = pages.heading(letters.page_text(raw)); K = letters.known()
+    def tab(v):
+        try: find.staff(v); return True
+        except ValueError: return False
+    if not any(map(tab, pics)): bars, asked, first, f = strummed(pics, K, lines, a)
+    else:
+        want = range(1, len(pics) + 1) if a.line == "all" else [int(a.line)]
+        if not all(1 <= n <= len(pics) for n in want): sys.exit(f"line {a.line} not found, the PDF has {len(pics)} pictures")
+        if a.learn: return learn(pics[want[0] - 1], *a.learn.split("="))
+        bars, first, asked = [], {}, []
+        for n in want:
+            first[len(bars)] = n
+            try: new = read(pics[n - 1])
+            except ValueError as e: asked.append(f"line {n}: {e}, left out"); continue
+            around = pages.around(pics[n - 1], K)
+            if new: put(new, around, K)
+            if around["cut"]: asked.append(f"line {n}: the PDF shows only the tops of the words under this line, so they are left out")
+            bars += new
+        bars = finish(bars); f = "song" if a.line == "all" else f"line-{a.line}"
+    has = lambda k, usual: getattr(a, k) or lines.get(k) or usual
+    if not has("tuning", None): asked.append("no tuning found, standard tuning used")
+    tempo = a.tempo or next((b["tempo"] for b in bars if b.get("tempo")), None) or lines.get("tempo")
+    if not tempo: asked.append("no tempo found, 120 used")
+    tempo = tempo or 120; tune = has("tuning", "E2 A2 D3 G3 B3 E4"); title = has("title", "Tab")
+    xml = musicxml(bars, tune.split(), tempo, title, lines.get("artist")); open(f"/out/{f}.musicxml", "w").write(xml)
+    every = [n for b in bars for n in b["notes"]]; words = sum(len(n.get("words", [])) for n in every + bars)
+    print(f"{title}{' by ' + lines['artist'] if lines.get('artist') else ''}; tuning {tune}; tempo {tempo}")
+    print(f"{f}: {len(bars)} bars, {len(every)} notes and chords, {sum(len(n['frets']) for n in every)} numbers, {words} words or syllables, sections: {', '.join(b['section'] for b in bars if b.get('section')) or 'none'}")
+    for t in asked: print(f"unsure, {t}")
     for i, b in enumerate(bars, 1):
         for u in b["unsure"]: print(f"unsure, bar {i}: {u}")
     if a.text:
         for i, t in enumerate(written(xml, True)): print(f"-- line {first.get(i)}\n" * (i in first) + f"{i + 1}: {t}")
     if a.truth: compare(written(xml), [t.strip() for t in open("/truth.txt").read().strip().split("|")])
+
+
+def strummed(pics, K, lines, a):
+    """A chord sheet as bars of strums. The page does not say how long a chord lasts, so that is a guess, and said."""
+    import chords
+    s = chords.sheet(pics, K); tune = (a.tuning or s["tuning"] or "E2 A2 D3 G3 B3 E4").split(); bars = []
+    if not any(E for _, E in s["parts"]): sys.exit("no tab and no chord sheet found in this PDF; only pages printed from Ultimate Guitar with Firefox are known to work")
+    lines.update({k: s[k] for k in ("title", "artist", "tuning", "tempo") if s[k]}); asked = list(dict.fromkeys(s["unsure"]))
+    if not s["strums"]: asked.append("no strumming pattern found, one strum a beat used")
+    for b in chords.bars(s, a.chords_per_bar):
+        notes = []
+        for length, name, new, strum, words in b["strums"]:
+            shape = s["shapes"].get(name, (None,))[0]
+            notes.append({"len": length, "dot": False, "short": False, "marks": {}, "frets": {6 - i: str(f) for i, f in enumerate(shape or []) if f is not None}, "strum": strum,
+                          "chord": chords.harmony(name, shape) if new and name else None, "words": [(w, False, False) for w in words]})
+            if not strum: notes[-1]["frets"] = {}
+        bars.append({"notes": notes, "size": b["size"], "section": b["section"], "unsure": []})
+    asked.append(f"how long the chords last: the page doesn't say, so each gets {'a whole bar' if a.chords_per_bar == 1 else f'1/{a.chords_per_bar} of a bar'} (change it with --chords-per-bar)")
+    return bars, asked, {}, "song"
 
 
 def learn(v, label, like):
@@ -219,12 +276,12 @@ def learn(v, label, like):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("file"); p.add_argument("out"); p.add_argument("--tuning", default="E2 A2 D3 G3 B3 E4", help="lowest string first")
-    p.add_argument("--line", default="all", help="one line, or all (default)"); p.add_argument("--text", action="store_true", help="also print what the finished file says"); p.add_argument("--learn", metavar="LABEL=LIKE", help="print shapes to add to shapes.json"); p.add_argument("--tempo", type=int, default=120); p.add_argument("--title", default="Tab"); p.add_argument("--truth"); p.add_argument("--pictures", action="count", default=0, help="only save pictures of the lines (twice: full size)"); p.add_argument("--inside", action="store_true")
+    p.add_argument("file"); p.add_argument("out"); p.add_argument("--tuning", help="lowest string first, if the page does not say or is wrong"); p.add_argument("--chords-per-bar", type=int, default=1, choices=(1, 2, 4), help="chord sheets only")
+    p.add_argument("--line", default="all", help="one line, or all (default)"); p.add_argument("--text", action="store_true", help="also print what the finished file says"); p.add_argument("--learn", metavar="LABEL=LIKE", help="print shapes to add to shapes.json"); p.add_argument("--tempo", type=int); p.add_argument("--title"); p.add_argument("--truth"); p.add_argument("--pictures", action="count", default=0, help="only save pictures of the lines (twice: full size)"); p.add_argument("--inside", action="store_true")
     a = p.parse_args()
     if a.inside: return inside(a)
     if not os.path.isfile(a.file): sys.exit(f"no such file: {a.file}")
-    if not all(re.fullmatch("[A-G]#?[0-9]", t) for t in a.tuning.split()) or len(a.tuning.split()) != 6: sys.exit('the tuning is six notes, lowest string first, sharps only: "E2 A2 D3 G3 B3 E4"')
+    if a.tuning and (not all(re.fullmatch("[A-G]#?[0-9]", t) for t in a.tuning.split()) or len(a.tuning.split()) != 6): sys.exit('the tuning is six notes, lowest string first, sharps only: "E2 A2 D3 G3 B3 E4"')
     if not shutil.which("bwrap"): sys.exit("bubblewrap (bwrap) is needed, install it first")
     os.makedirs(a.out, exist_ok=True); r = os.path.realpath; system = []
     for p in ("/lib", "/lib64"):      # where these point differs between Linux systems

@@ -93,3 +93,14 @@ def curve(v, glyphs, xa, xb, y, g):
     for _, (x0, y0, x1, y1) in glyphs: ink[y0:y1, x0:x1] = False
     low = ink[row(.97):row(.74)]; high = ink[row(1.75):row(1.05)]; at = lambda f: int(xa + f * d)
     return bool(low[:, at(0):at(.3)].any() and low[:, at(.7):at(1) + 1].any() and not low[:, at(.35):at(.65)].any() and high[:, at(.35):at(.65)].any(0).mean() > .9)
+
+
+def arrow(ink, n, ys, g):
+    """A chord played string by string has a tall arrow just before it: "up" is from the lowest string to the highest."""
+    y = [ys[s - 1] for s in n["frets"]]; a, b = int(min(y)), int(max(y)); x0, x1 = max(0, int(n["x0"] - 1.3 * g)), int(n["x0"] - .1 * g)
+    for l, r in runs(ink[a:b, x0:x1].all(0)):
+        if r - l > .2 * g or x1 - x0 < g / 2 or ink[int(ys[0]):int(ys[5]) + 1, x0 + l:x0 + r].all(0).any(): continue      # a bar line
+        x = x0 + (l + r) // 2; k = int(.35 * g); box = ink[max(0, int(a - .8 * g)):int(b + .8 * g), max(0, x - k):x + k]; rows = [int(t.sum()) for t in box]
+        head = lambda part: sum(.2 * g < t < 1.9 * k for t in part); third = len(rows) // 4; up, down = head(rows[:third]), head(rows[-third:])
+        if max(up, down) >= .15 * g and up != down: return "up" if up > down else "down"
+    return None
